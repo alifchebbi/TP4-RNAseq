@@ -1,0 +1,405 @@
+---
+title: "TP 4 : Transcriptomique (RNA-seq) avec R"
+subtitle: "Effet de l'inactivation du gène *pasilla* chez *Drosophila melanogaster*"
+author: "Nom, Prénom - Groupe : ..."
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 7, fig.height = 5)
+```
+
+> **Comment travailler ?** Exécutez les blocs de code un par un (bouton vert ▶ en haut à droite de chaque bloc), lisez les sorties, puis écrivez vos réponses sous chaque **Réponse :**. A la fin, cliquez sur **Knit** pour produire votre compte rendu en HTML.
+
+# Objectifs
+
+- Comprendre les étapes d'une analyse RNA-seq : des lectures brutes à la table de comptage.
+- Identifier les gènes différentiellement exprimés (GDE) et interpréter les statistiques (log2 fold-change, p-value ajustée).
+- Réaliser une analyse d'enrichissement fonctionnel (GO, KEGG, Reactome) et une analyse de réseau d'interactions.
+- Relier les résultats transcriptomiques au phénotype étudié (lien génotype fonctionnel - phénotype).
+
+**Le jeu de données.** Brooks et al. (2011, *Genome Research*) ont inactivé par ARN interférent le gène *pasilla* (*ps*), un régulateur de l'épissage alternatif, dans des cellules S2-DRSC de drosophile. Nous comparons **4 échantillons contrôles (`ctrl`)** et **3 échantillons traités par ARNi (`trt`)**. Certains échantillons ont été séquencés en *single-read*, d'autres en *paired-end*.
+
+# Chargement des paquets et des données
+
+```{r paquets}
+library(DESeq2)      # analyse différentielle
+library(ggplot2)     # graphiques
+library(ggrepel)     # étiquettes lisibles sur les graphiques
+library(pheatmap)    # carte de chaleur
+library(gprofiler2)  # conversion d'identifiants + enrichissement
+library(igraph)      # analyse de réseau
+library(STRINGdb)    # interactions protéine-protéine
+```
+
+Les données sont dans le dossier `data/`. Si vous ne les avez pas, elles sont lues directement sur GitHub.
+
+```{r donnees}
+url_github <- "https://raw.githubusercontent.com/alifchebbi/TP4-RNAseq/main/data/"
+chemin <- function(f) {
+  local <- file.path("data", f)
+  if (file.exists(local)) local else paste0(url_github, f)
+}
+
+counts <- as.matrix(read.delim(chemin("counts_matrix.tsv"), row.names = 1,
+                               check.names = FALSE))
+info <- read.csv(chemin("sample_info.csv"), row.names = 1)
+info$condition <- factor(info$condition, levels = c("ctrl", "trt"))
+info$type      <- factor(info$type)
+longueurs <- read.delim(chemin("gene_lengths.tsv"), row.names = 1)
+
+stopifnot(all(colnames(counts) == rownames(info)))   # même ordre d'échantillons
+dir.create("resultats", showWarnings = FALSE)
+
+dim(counts)       # nombre de gènes x nombre d'échantillons
+head(counts)
+info
+```
+
+# Partie A : des lectures à la table de comptage
+
+## Le pipeline (Galaxy ou ligne de commande)
+
+La matrice `counts_matrix.tsv` que vous venez de charger est le **produit final** des étapes suivantes, réalisables sans programmation sur Galaxy (<https://usegalaxy.eu>, tutoriel *Reference-based RNA-Seq data analysis* sur <https://training.galaxyproject.org>) :
+
+1. Importer les fichiers FASTQ dans un historique Galaxy.
+2. Contrôler la qualité (FastQC, MultiQC) et nettoyer les lectures (Cutadapt ou fastp).
+3. Aligner les lectures sur le génome de référence (HISAT2 ou STAR) et vérifier le taux d'alignement.
+4. Compter les lectures par gène avec featureCounts et le fichier d'annotation (GTF).
+5. Rassembler les comptages en une matrice gènes x échantillons.
+
+Equivalent en ligne de commande (pour information, **ne pas exécuter dans R**) :
+
+```bash
+hisat2-build genome.fa genome_idx
+hisat2 -x genome_idx -1 ctrl1_R1.fq.gz -2 ctrl1_R2.fq.gz -p 8 | samtools sort -o ctrl1.bam
+featureCounts -p --countReadPairs -a annotation.gtf -o counts.txt *.bam
+```
+
+## Lectures séquencées et lectures comptées
+
+```{r taux}
+info$taux_comptage <- round(100 * info$reads_counted / info$reads_sequenced, 1)
+info[, c("condition", "type", "reads_sequenced", "reads_counted", "taux_comptage")]
+
+ggplot(info, aes(x = rownames(info), y = colSums(counts) / 1e6, fill = condition)) +
+  geom_col() +
+  labs(x = NULL, y = "Lectures assignées aux gènes (millions)",
+       title = "Profondeur de séquençage par échantillon") +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+**Question 1.** Quel est le taux de lectures comptées pour chaque échantillon ? (Si vous avez fait la partie Galaxy, donnez aussi le taux d'alignement HISAT2.) A partir de quelle valeur un taux d'alignement vous paraît-il insuffisant ? Les profondeurs de séquençage sont-elles comparables entre échantillons ?
+
+**Réponse :**
+
+## Normalisation : CPM, FPKM et TPM
+
+Les comptages bruts dépendent de la profondeur de séquençage et de la longueur des gènes.
+
+- **CPM** : comptages par million de lectures.
+- **FPKM/RPKM** : par kilobase de gène et par million de lectures.
+- **TPM** : normalisation par la longueur, puis par million ; la somme des TPM est identique pour tous les échantillons.
+
+```{r normalisation}
+L_kb <- longueurs[rownames(counts), "length_bp"] / 1000   # longueur en kb
+
+cpm  <- t(t(counts) / colSums(counts)) * 1e6
+fpkm <- cpm / L_kb
+rpk  <- counts / L_kb
+tpm  <- t(t(rpk) / colSums(rpk, na.rm = TRUE)) * 1e6
+
+# Vérification : somme des colonnes
+round(colSums(cpm))
+round(colSums(fpkm, na.rm = TRUE))
+round(colSums(tpm, na.rm = TRUE))
+
+# Le gène pasilla lui-même (FBgn0261552)
+ps <- "FBgn0261552"
+round(rbind(brut = counts[ps, ], CPM = cpm[ps, ], TPM = tpm[ps, ]), 1)
+```
+
+**A vous.** Comparez la somme des FPKM et la somme des TPM entre échantillons. Laquelle est constante ? Pourquoi est-ce utile ? Que remarquez-vous pour le gène *pasilla* entre `ctrl` et `trt` ?
+
+**Réponse :**
+
+> Pour l'analyse différentielle, **DESeq2 utilise les comptages bruts** et sa propre normalisation (facteurs de taille, méthode de la médiane des ratios). On ne lui donne jamais des CPM ou des TPM.
+
+# Partie B : gènes différentiellement exprimés (DESeq2)
+
+## Lancer DESeq2
+
+```{r deseq2}
+dds <- DESeqDataSetFromMatrix(countData = counts, colData = info,
+                              design = ~ condition)
+dds <- dds[rowSums(counts(dds)) >= 10, ]      # filtrage des gènes peu exprimés
+nrow(dds)                                      # gènes conservés
+
+dds <- DESeq(dds)
+
+# Facteurs de taille (normalisation DESeq2) vs profondeur relative
+data.frame(facteur_taille = round(sizeFactors(dds), 2),
+           profondeur_rel = round(colSums(counts) / mean(colSums(counts)), 2))
+
+res <- results(dds, contrast = c("condition", "trt", "ctrl"), alpha = 0.05)
+summary(res)
+```
+
+## Annoter les gènes (symboles officiels)
+
+Les identifiants FlyBase (`FBgn...`) sont convertis en symboles avec g:Profiler (connexion Internet requise).
+
+```{r annotation}
+res_df <- as.data.frame(res)
+res_df$gene_id <- rownames(res_df)
+res_df <- res_df[!is.na(res_df$padj), ]
+
+conv <- tryCatch(gconvert(res_df$gene_id, organism = "dmelanogaster"),
+                 error = function(e) NULL)
+if (!is.null(conv)) {
+  conv <- conv[!duplicated(conv$input), ]
+  res_df$symbol      <- conv$name[match(res_df$gene_id, conv$input)]
+  res_df$description <- conv$description[match(res_df$gene_id, conv$input)]
+}
+if (is.null(res_df$symbol)) res_df$symbol <- res_df$gene_id
+res_df$symbol[is.na(res_df$symbol)] <- res_df$gene_id[is.na(res_df$symbol)]
+
+# Classement des gènes (critères : padj < 0,05 et |log2FC| >= 1)
+res_df$sens <- "NS"
+res_df$sens[res_df$padj < 0.05 & res_df$log2FoldChange >=  1] <- "Sur-exprimé"
+res_df$sens[res_df$padj < 0.05 & res_df$log2FoldChange <= -1] <- "Sous-exprimé"
+table(res_df$sens)
+
+# Contrôle positif : le gène pasilla doit être sous-exprimé après ARNi
+res_df[ps, c("symbol", "log2FoldChange", "padj", "sens")]
+
+write.csv(res_df[order(res_df$padj), ], "resultats/resultats_DESeq2.csv", row.names = FALSE)
+```
+
+**Question 2.** Combien de gènes sont sur-exprimés et sous-exprimés avec les critères padj < 0,05 et |log2FC| ≥ 1 ? Que représente un log2FC de -2 ? Le gène *pasilla* est-il bien sous-exprimé (contrôle de l'efficacité de l'ARNi) ?
+
+**Réponse :**
+
+**Question 3.** Pourquoi utilise-t-on une p-value ajustée (FDR, Benjamini-Hochberg) plutôt que la p-value brute ? (Indice : combien de tests sont réalisés ici ? Combien de faux positifs attendrait-on avec p < 0,05 ?)
+
+```{r fdr}
+n_tests <- sum(!is.na(res$pvalue))
+n_tests
+sum(res$pvalue < 0.05, na.rm = TRUE)   # gènes "significatifs" sans correction
+n_tests * 0.05                          # faux positifs attendus par hasard
+```
+
+**Réponse :**
+
+## Analyse en composantes principales (ACP)
+
+```{r acp}
+vsd <- vst(dds, blind = TRUE)      # transformation stabilisant la variance
+pca <- plotPCA(vsd, intgroup = c("condition", "type"), returnData = TRUE)
+pv  <- round(100 * attr(pca, "percentVar"))
+
+ggplot(pca, aes(PC1, PC2, color = condition, shape = type)) +
+  geom_point(size = 4) +
+  geom_text_repel(aes(label = name), show.legend = FALSE) +
+  labs(x = paste0("PC1 (", pv[1], " %)"), y = paste0("PC2 (", pv[2], " %)"),
+       title = "ACP des échantillons") +
+  theme_minimal()
+```
+
+**Question 4.** Que montre l'ACP ? Les réplicats d'une même condition se regroupent-ils ? Quel facteur explique l'axe PC2 ? Quelle conséquence si les réplicats ne se regroupent pas ?
+
+**Réponse :**
+
+## Volcano plot
+
+```{r volcano, fig.width = 8, fig.height = 6}
+top_labels <- head(res_df[order(res_df$padj), ], 15)
+
+ggplot(res_df, aes(log2FoldChange, -log10(padj), color = sens)) +
+  geom_point(alpha = 0.6, size = 1.2) +
+  scale_color_manual(values = c("Sur-exprimé" = "firebrick",
+                                "Sous-exprimé" = "steelblue", "NS" = "grey75")) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_text_repel(data = top_labels, aes(label = symbol), color = "black",
+                  size = 3, max.overlaps = Inf) +
+  labs(x = "log2 fold-change (trt / ctrl)", y = "-log10(padj)", color = NULL,
+       title = "Volcano plot : ARNi pasilla vs contrôle") +
+  theme_minimal()
+```
+
+## Carte de chaleur des 30 gènes les plus significatifs
+
+```{r heatmap, fig.height = 7}
+top30 <- head(res_df$gene_id[order(res_df$padj)], 30)
+mat <- assay(vsd)[top30, ]
+mat <- mat - rowMeans(mat)                    # centrage par gène
+rownames(mat) <- res_df[top30, "symbol"]
+pheatmap(mat, annotation_col = as.data.frame(info[, c("condition", "type")]),
+         main = "Top 30 GDE (expression centrée, vst)")
+```
+
+## Tableau 8 : gènes les plus différentiellement exprimés
+
+```{r tableau8}
+up   <- subset(res_df, sens == "Sur-exprimé");  up   <- up[order(up$padj), ][1:3, ]
+down <- subset(res_df, sens == "Sous-exprimé"); down <- down[order(down$padj), ][1:3, ]
+tab8 <- rbind(up, down)
+tab8$Sens <- ifelse(tab8$log2FoldChange > 0, "↑", "↓")
+knitr::kable(data.frame(Gène = tab8$symbol, ID = tab8$gene_id,
+                        log2FC = round(tab8$log2FoldChange, 2),
+                        padj = signif(tab8$padj, 3), Sens = tab8$Sens),
+             row.names = FALSE)
+```
+
+**A vous.** Complétez la colonne « Fonction connue » pour ces 6 gènes en consultant FlyBase (<https://flybase.org>) ou UniProt (<https://www.uniprot.org>).
+
+| Gène | Fonction connue (FlyBase / UniProt) |
+|------|-------------------------------------|
+|      |                                     |
+|      |                                     |
+|      |                                     |
+|      |                                     |
+|      |                                     |
+|      |                                     |
+
+# Partie C : enrichissement fonctionnel
+
+Un test d'enrichissement compare la proportion de gènes associés à un terme dans la liste de GDE à celle observée dans l'ensemble des gènes exprimés (**univers**). Le résultat est un terme **sur-représenté**, pas la preuve qu'une voie est activée.
+
+```{r enrichissement}
+univers    <- rownames(dds)                                   # gènes exprimés
+genes_up   <- res_df$gene_id[res_df$sens == "Sur-exprimé"]
+genes_down <- res_df$gene_id[res_df$sens == "Sous-exprimé"]
+
+gost_res <- gost(query = list("Sur-exprimés" = genes_up, "Sous-exprimés" = genes_down),
+                 organism = "dmelanogaster",
+                 custom_bg = univers, domain_scope = "custom",
+                 sources = c("GO:BP", "KEGG", "REAC"),
+                 user_threshold = 0.05, evcodes = TRUE)
+
+enr <- gost_res$result
+enr <- enr[order(enr$query, enr$p_value),
+           c("query", "source", "term_id", "term_name", "term_size",
+             "intersection_size", "p_value", "intersection")]
+knitr::kable(head(enr[, -8], 20), row.names = FALSE, digits = 30)
+write.csv(enr, "resultats/enrichissement_gprofiler.csv", row.names = FALSE)
+```
+
+```{r enrichissement_graphe, fig.width = 9, fig.height = 6}
+top_enr <- do.call(rbind, lapply(split(enr, enr$query), head, 10))
+ggplot(top_enr, aes(x = -log10(p_value), y = reorder(term_name, -log10(p_value)),
+                    fill = source)) +
+  geom_col() +
+  facet_wrap(~ query, scales = "free_y", ncol = 1) +
+  labs(x = "-log10(p ajustée)", y = NULL, title = "Termes les plus enrichis") +
+  theme_minimal()
+
+gostplot(gost_res, interactive = TRUE)   # graphique interactif (survolez les points)
+```
+
+> **Comparaison (facultatif).** Copiez les listes `genes_up` et `genes_down` (fichier `resultats/resultats_DESeq2.csv`) dans Metascape (<https://metascape.org>, espèce *D. melanogaster*) et comparez avec g:Profiler.
+
+**Question 5.** Citez les trois processus biologiques ou voies les plus significativement enrichis (séparément pour les gènes sur- et sous-exprimés). En quoi sont-ils cohérents avec le phénotype étudié ?
+
+**Réponse :**
+
+# Partie D : réseau d'interactions (STRING)
+
+```{r string}
+dir.create("resultats/string_cache", showWarnings = FALSE)
+string_db <- STRINGdb$new(version = "12.0", species = 7227,        # 7227 = drosophile
+                          score_threshold = 700,                    # confiance élevée
+                          input_directory = "resultats/string_cache")
+
+gde <- subset(res_df, sens != "NS")[, c("gene_id", "symbol", "log2FoldChange", "padj")]
+mapped <- string_db$map(gde, "gene_id", removeUnmappedRows = TRUE)
+inter  <- string_db$get_interactions(mapped$STRING_id)
+
+g <- simplify(graph_from_data_frame(unique(inter[, c("from", "to")]), directed = FALSE))
+V(g)$symbol <- mapped$symbol[match(V(g)$name, mapped$STRING_id)]
+V(g)$lfc    <- mapped$log2FoldChange[match(V(g)$name, mapped$STRING_id)]
+cat("Noeuds :", vcount(g), " - Arêtes :", ecount(g), "\n")
+
+# Métriques topologiques et hubs
+hubs <- data.frame(symbol = V(g)$symbol, degre = degree(g),
+                   intermediarite = round(betweenness(g)), log2FC = round(V(g)$lfc, 2))
+hubs <- hubs[order(-hubs$degre), ]
+knitr::kable(head(hubs, 10), row.names = FALSE)
+```
+
+```{r reseau, fig.width = 9, fig.height = 8}
+set.seed(1)
+deg_n <- degree(g)
+plot(g, layout = layout_with_fr(g),
+     vertex.color = ifelse(V(g)$lfc > 0, "firebrick", "steelblue"),
+     vertex.size  = 3 + 1.5 * sqrt(deg_n),
+     vertex.label = ifelse(deg_n >= sort(deg_n, decreasing = TRUE)[min(10, vcount(g))],
+                           V(g)$symbol, NA),
+     vertex.label.color = "black", vertex.label.cex = 0.8, edge.color = "grey80",
+     main = "Réseau STRING des GDE (rouge = sur-exprimé, bleu = sous-exprimé)")
+
+string_db$get_link(mapped$STRING_id)   # lien pour voir le réseau sur string-db.org
+```
+
+**Exporter vers Cytoscape (facultatif).** Dans Cytoscape : *File > Import > Network from File* (`reseau_aretes.tsv`), puis *File > Import > Table from File* (`reseau_noeuds.tsv`) pour colorer les noeuds selon le log2FC ; disposition *Prefuse Force Directed* ; *Tools > Analyze Network*.
+
+```{r cytoscape}
+aretes <- igraph::as_data_frame(g, what = "edges")
+aretes$from <- V(g)$symbol[match(aretes$from, V(g)$name)]
+aretes$to   <- V(g)$symbol[match(aretes$to,   V(g)$name)]
+write.table(aretes, "resultats/reseau_aretes.tsv", sep = "\t", quote = FALSE, row.names = FALSE)
+write.table(hubs,   "resultats/reseau_noeuds.tsv", sep = "\t", quote = FALSE, row.names = FALSE)
+```
+
+Les hubs apparaissent-ils dans les termes enrichis ?
+
+```{r hubs_termes}
+top_hubs <- head(hubs$symbol, 3)
+ids_hubs <- res_df$gene_id[match(top_hubs, res_df$symbol)]
+for (i in seq_along(ids_hubs)) {
+  termes <- enr$term_name[grepl(ids_hubs[i], enr$intersection)]
+  cat("\n", top_hubs[i], ":", if (length(termes)) paste(head(termes, 5), collapse = " | ")
+      else "aucun terme enrichi", "\n")
+}
+```
+
+**Question 6.** Identifiez trois hubs du réseau. Sont-ils présents parmi les termes enrichis de la partie C ?
+
+**Réponse :**
+
+# Question de synthèse
+
+**Question 7.** En vous appuyant sur l'ensemble de vos résultats (GDE, voies enrichies, hubs du réseau), proposez un scénario moléculaire expliquant le phénotype étudié. Présentez-le en 5 minutes à l'oral, en vous appuyant sur le volcano plot, le graphique d'enrichissement et le réseau.
+
+**Réponse :**
+
+# Pour aller plus loin (bonus)
+
+L'ACP montre un effet du type de séquençage (*single-read* / *paired-end*). On peut l'intégrer comme **covariable** dans le modèle :
+
+```{r bonus}
+dds2 <- DESeqDataSetFromMatrix(counts, info, design = ~ type + condition)
+dds2 <- DESeq(dds2[rowSums(counts(dds2)) >= 10, ])
+res2 <- results(dds2, contrast = c("condition", "trt", "ctrl"), alpha = 0.05)
+summary(res2)
+sum(res2$padj < 0.05 & abs(res2$log2FoldChange) >= 1, na.rm = TRUE)
+```
+
+**Bonus.** Le nombre de GDE augmente-t-il ? Pourquoi la prise en compte d'un effet « lot » augmente-t-elle la puissance statistique ?
+
+**Réponse :**
+
+# Informations de session
+
+```{r session}
+sessionInfo()
+```

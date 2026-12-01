@@ -1,0 +1,8 @@
+sample,condition,type,reads_sequenced,reads_counted
+untreated1,ctrl,single-read,17812866,14924838
+untreated2,ctrl,single-read,34284521,20764558
+untreated3,ctrl,paired-end,21085250,10283129
+untreated4,ctrl,paired-end,24429948,11653031
+treated1,trt,single-read,35158667,15679615
+treated2,trt,paired-end,24485070,15620018
+treated3,trt,paired-end,24887328,12733865
